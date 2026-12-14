@@ -31,7 +31,8 @@ AI_JOBS_ROOT = Path(__file__).resolve().parent / "ai_pending_jobs"
 JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 RESULT_SUFFIX = ".jpg"
-WORKER_FALLBACK_SECONDS = 5
+# New jobs wake the worker immediately via _worker_wakeup; this is only a safety-net poll.
+WORKER_FALLBACK_SECONDS = 60
 
 CUSTOM_TEMPLATE_ID = "custom"
 CUSTOM_BUTTON = "✏️ СВОЁ"

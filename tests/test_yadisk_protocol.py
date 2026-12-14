@@ -143,6 +143,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         yadisk_poll._inflight.clear()
         yadisk_poll._retry_after.clear()
         yadisk_poll._failures.clear()
+        yadisk_poll._not_found_failures.clear()
 
     def tearDown(self):
         yadisk_poll._inflight.clear()
@@ -245,6 +246,55 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         send.assert_not_awaited()
         delete.assert_not_awaited()
         self.assertEqual(download_file.await_args.args[0], "/event/photo.jpg")
+        self.assertEqual(yadisk_poll._state["handled_messages"], [])
+
+    async def test_session_media_404_drops_stale_manifest_after_max_attempts(self):
+        manifest = {
+            "schema_version": 2,
+            "message_type": "session_ready",
+            "event_folder": "deleted_event",
+            "session_id": "gone123",
+            "created_at": "2026-11-21T14:15:10+00:00",
+            "files": [{
+                "name": "photo.jpg",
+                "kind": "photo",
+                "size": 5,
+                "md5": None,
+            }],
+        }
+        item = {
+            "name": "session_gone123.json",
+            "path": "disk:/photobooth_system/control/to_vps/session_gone123.json",
+        }
+        yadisk_poll._state = {"handled_messages": []}
+        not_found = yadisk_poll._YaDiskNotFoundError("download URL 404: DiskNotFoundError")
+
+        with patch("yadisk_poll._download_bytes", AsyncMock(
+                return_value=json.dumps(manifest).encode("utf-8"))), \
+             patch("yadisk_poll._download_file", AsyncMock(side_effect=not_found)), \
+             patch("yadisk_poll._state_save"), \
+             patch(
+                 "yadisk_poll.session_delivery.enabled_providers",
+                 return_value=("telegram",),
+             ), \
+             patch(
+                 "yadisk_poll.session_delivery.send_session",
+                 AsyncMock(),
+             ) as send, \
+             patch(
+                 "yadisk_poll._delete_inbox_message",
+                 AsyncMock(return_value=True),
+             ) as delete:
+            for _ in range(yadisk_poll.MAX_NOT_FOUND_ATTEMPTS - 1):
+                ok = await _process_manifest(item)
+                self.assertFalse(ok)
+                delete.assert_not_awaited()
+
+            ok = await _process_manifest(item)
+
+        self.assertTrue(ok)
+        send.assert_not_awaited()
+        delete.assert_awaited_once_with(item["name"])
         self.assertEqual(yadisk_poll._state["handled_messages"], [])
 
     async def test_one_inbox_dispatches_sessions_and_responses_separately(self):

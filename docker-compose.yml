@@ -6,11 +6,6 @@ services:
       - "127.0.0.1:${DB_HOST_PORT:-55433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
-      interval: 5s
-      timeout: 5s
-      retries: 12
     restart: unless-stopped
 
   app:
@@ -18,9 +13,7 @@ services:
     env_file: .env
     volumes:
       - .:/app
-    depends_on:
-      postgres:
-        condition: service_healthy
+    depends_on: [postgres]
     restart: unless-stopped
 
 volumes:

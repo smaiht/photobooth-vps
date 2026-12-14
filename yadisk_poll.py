@@ -38,6 +38,9 @@ POLL_INTERVAL = 5
 # One failed message must not be re-downloaded and re-uploaded every poll: a
 # permanent provider rejection would otherwise burn bandwidth in a tight loop.
 RETRY_BACKOFF_SECONDS = (30, 60, 120, 300)
+# Drop a session manifest whose media return HTTP 404 this many times in a row
+# (e.g. the event folder was deleted on Yandex.Disk), instead of retrying forever.
+MAX_NOT_FOUND_ATTEMPTS = 5
 PAGE_SIZE = 1000
 MAX_INBOX_MESSAGE_SIZE = 4 * 1024 * 1024
 STATE_FILE = Path(__file__).resolve().parent / "vps_yadisk_state.json"
@@ -59,6 +62,11 @@ _configured = False
 _inflight: set[str] = set()
 _retry_after: dict[str, float] = {}
 _failures: dict[str, int] = {}
+_not_found_failures: dict[str, int] = {}
+
+
+class _YaDiskNotFoundError(RuntimeError):
+    """Raised when Yandex.Disk reports HTTP 404 for a session file."""
 
 ResponseHandler = Callable[[dict], Awaitable[bool]]
 NoticeHandler = Callable[[dict], Awaitable[bool]]
@@ -322,10 +330,14 @@ async def _download_bytes(
     async with _session.get(
         f"{API}/resources/download", params={"path": remote_path}
     ) as response:
+        if response.status == 404:
+            raise _YaDiskNotFoundError(f"download URL 404: {await response.text()}")
         if response.status != 200:
             raise RuntimeError(f"download URL {response.status}: {await response.text()}")
         href = (await response.json())["href"]
     async with _transfer_session.get(href) as response:
+        if response.status == 404:
+            raise _YaDiskNotFoundError(f"download 404: {await response.text()}")
         if response.status != 200:
             raise RuntimeError(f"download {response.status}: {await response.text()}")
         payload = await response.read()
@@ -444,10 +456,14 @@ async def _download_file(remote_path: str, local_path: Path, expected: dict) -> 
     async with _session.get(
         f"{API}/resources/download", params={"path": remote_path}
     ) as response:
+        if response.status == 404:
+            raise _YaDiskNotFoundError(f"download URL 404: {await response.text()}")
         if response.status != 200:
             raise RuntimeError(f"download URL {response.status}: {await response.text()}")
         href = (await response.json())["href"]
     async with _transfer_session.get(href) as response:
+        if response.status == 404:
+            raise _YaDiskNotFoundError(f"download 404: {await response.text()}")
         if response.status != 200:
             raise RuntimeError(f"download {response.status}: {await response.text()}")
         with local_path.open("wb") as target:
@@ -530,9 +546,26 @@ async def _deliver_session(manifest: dict, message_name: str) -> bool:
                 await _download_file(
                     f"{manifest['event_folder']}/{entry['name']}", local_path, entry)
                 local_files.append((local_path, entry["kind"]))
+        except _YaDiskNotFoundError as exc:
+            attempts = _not_found_failures.get(message_name, 0) + 1
+            _not_found_failures[message_name] = attempts
+            if attempts >= MAX_NOT_FOUND_ATTEMPTS:
+                log.error(
+                    "YaDisk: session %s media missing after %d attempts (%s); "
+                    "dropping stale inbox message %s",
+                    manifest["session_id"],
+                    attempts,
+                    exc,
+                    message_name,
+                )
+                _not_found_failures.pop(message_name, None)
+                return True
+            log.warning(f"YaDisk: session download failed, keeping inbox: {exc}")
+            return False
         except Exception as exc:
             log.warning(f"YaDisk: session download failed, keeping inbox: {exc}")
             return False
+        _not_found_failures.pop(message_name, None)
 
         delivered_all = True
         for provider in pending:
@@ -646,6 +679,7 @@ async def _process_notice(
 def _note_success(message_name: str) -> None:
     _retry_after.pop(message_name, None)
     _failures.pop(message_name, None)
+    _not_found_failures.pop(message_name, None)
 
 
 def _note_failure(message_name: str) -> None:
@@ -745,6 +779,8 @@ async def _poll_once(
         del _retry_after[message_name]
     for message_name in set(_failures) - listed:
         del _failures[message_name]
+    for message_name in set(_not_found_failures) - listed:
+        del _not_found_failures[message_name]
 
 
 async def yadisk_poll_loop(
@@ -782,6 +818,7 @@ async def yadisk_init(
     _inflight.clear()
     _retry_after.clear()
     _failures.clear()
+    _not_found_failures.clear()
     _token = os.environ.get("YADISK_TOKEN", "").strip()
     folder_name = str(folder or "").strip().strip("/")
     bus_name = str(control_folder or "").strip().strip("/")
